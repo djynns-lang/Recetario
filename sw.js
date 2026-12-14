@@ -1,5 +1,6 @@
 // Cambia la versión al publicar cambios para que los móviles descarguen la nueva.
-const CACHE = 'recetario-v2';
+const CACHE = 'recetario-v3';
+const SHARE = 'recetario-share'; // lo compartido desde otras apps (Android), hasta que la app lo recoge
 const ASSETS = [
   './',
   './index.html',
@@ -19,7 +20,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== SHARE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -27,6 +28,13 @@ self.addEventListener('activate', (e) => {
 // Solo se cachean los archivos de la app; las llamadas a Gemini van siempre a la red.
 self.addEventListener('fetch', (e) => {
   const req = e.request;
+
+  // Android: "Compartir → Recetario" llega aquí con el vídeo o el enlace.
+  if (req.method === 'POST' && new URL(req.url).pathname.endsWith('/share-target')) {
+    e.respondWith(receiveShare(req));
+    return;
+  }
+
   if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
 
   e.respondWith(
@@ -44,3 +52,28 @@ self.addEventListener('fetch', (e) => {
     }),
   );
 });
+
+async function receiveShare(req) {
+  const back = new URL('./?shared=1', self.registration.scope).href;
+  try {
+    const form = await req.formData();
+    const cache = await caches.open(SHARE);
+    const meta = {
+      title: form.get('title') || '',
+      text: form.get('text') || '',
+      url: form.get('url') || '',
+      video: false,
+    };
+    const video = form.get('video');
+    if (video && typeof video !== 'string' && video.size) {
+      await cache.put('./shared-video', new Response(video, {
+        headers: { 'Content-Type': video.type || 'video/mp4', 'X-File-Name': encodeURIComponent(video.name || 'video.mp4') },
+      }));
+      meta.video = true;
+    }
+    await cache.put('./shared-meta', new Response(JSON.stringify(meta), { headers: { 'Content-Type': 'application/json' } }));
+  } catch {
+    /* si falla, la app se abre igualmente sin nada precargado */
+  }
+  return Response.redirect(back, 303);
+}

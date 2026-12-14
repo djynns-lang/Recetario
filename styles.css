@@ -75,6 +75,15 @@ input[type=url], input[type=text], input[type=password], input[type=search], tex
 input:focus, textarea:focus { border-color: var(--accent); }
 textarea { resize: vertical; margin-top: 8px; }
 
+.guide {
+  margin-top: 12px; padding: 14px 16px;
+  background: var(--accent-soft); border-radius: 12px; font-size: .92rem;
+}
+.guide p { margin: 4px 0 8px; color: var(--muted); }
+.guide ol { margin: 0; padding-left: 20px; }
+.guide li { margin-bottom: 6px; }
+.guide.ok strong { color: var(--accent); }
+
 .divider { display: flex; align-items: center; gap: 12px; color: var(--muted); margin: 16px 0; font-size: .9rem; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 

@@ -61,6 +61,39 @@ function youtubeUrl(url) {
   return m ? `https://www.youtube.com/watch?v=${m[1]}` : null;
 }
 
+const isAndroid = /android/i.test(navigator.userAgent);
+
+const SOCIAL = [
+  {
+    name: 'Instagram',
+    test: /(^|\.)instagram\.com$/i,
+    steps: [
+      'En Instagram, abre el reel y pulsa el <strong>avión de papel</strong> (Compartir).',
+      'Pulsa <strong>Descargar</strong>. Si no aparece, usa la <strong>grabación de pantalla</strong> del móvil mientras se reproduce.',
+    ],
+  },
+  {
+    name: 'TikTok',
+    test: /(^|\.)tiktok\.com$/i,
+    steps: [
+      'En TikTok, abre el vídeo y pulsa <strong>Compartir</strong> (la flecha).',
+      'Pulsa <strong>Guardar vídeo</strong>. Si no aparece, usa la <strong>grabación de pantalla</strong>.',
+    ],
+  },
+  {
+    name: 'Facebook',
+    test: /(^|\.)(facebook\.com|fb\.watch)$/i,
+    steps: [
+      'En Facebook, abre el vídeo y pulsa los <strong>tres puntos</strong>.',
+      'Pulsa <strong>Guardar en el dispositivo</strong> si aparece, o usa la <strong>grabación de pantalla</strong>.',
+    ],
+  },
+];
+
+function socialNetwork(url) {
+  try { const h = new URL(url).hostname; return SOCIAL.find((s) => s.test.test(h)) || null; } catch { return null; }
+}
+
 function firstUrl(text) {
   const m = String(text || '').match(/https?:\/\/[^\s]+/i);
   return m ? m[0] : '';
@@ -291,21 +324,50 @@ $('#dlg-settings').addEventListener('close', () => {
   toast('Ajustes guardados');
 });
 
-$('#in-file').addEventListener('change', (e) => {
-  selectedFile = e.target.files[0] || null;
+/* ---------- Vídeo seleccionado y guía para redes sociales ---------- */
+function setFile(file) {
+  selectedFile = file || null;
   const label = $('#file-label');
   const drop = label.closest('.file-drop');
   if (selectedFile) {
     label.textContent = `${selectedFile.name} (${(selectedFile.size / 1048576).toFixed(1)} MB)`;
     drop.classList.add('has-file');
-    $('#in-url').value = '';
   } else {
+    $('#in-file').value = '';
     label.textContent = 'Subir un vídeo desde el móvil';
     drop.classList.remove('has-file');
   }
-});
+  updateGuide();
+}
+
+function updateGuide() {
+  const url = $('#in-url').value.trim();
+  const net = socialNetwork(url);
+  const guide = $('#guide');
+  guide.hidden = !net;
+  guide.classList.toggle('ok', !!(net && selectedFile));
+  $('#divider-text').textContent = net && !selectedFile ? 'sube aquí el vídeo' : 'o';
+  if (!net) return;
+
+  if (selectedFile) {
+    $('#guide-title').textContent = 'Listo: vídeo cargado';
+    $('#guide-why').textContent = `Se usará el vídeo y se guardará el enlace de ${net.name} como fuente.`;
+    $('#guide-steps').innerHTML = '';
+    return;
+  }
+  $('#guide-title').textContent = `Los enlaces de ${net.name} necesitan el vídeo`;
+  $('#guide-why').textContent = `${net.name} no deja ver sus vídeos sin iniciar sesión, así que hay que descargarlo primero.`;
+  const finish = isAndroid
+    ? 'En la galería, comparte el vídeo y elige <strong>Recetario</strong>. O pulsa «Subir un vídeo» aquí abajo.'
+    : 'Vuelve aquí y pulsa <strong>«Subir un vídeo»</strong> aquí abajo.';
+  $('#guide-steps').innerHTML = net.steps.map((s) => `<li>${s}</li>`).join('') + `<li>${finish}</li>`;
+}
+
+$('#in-file').addEventListener('change', (e) => setFile(e.target.files[0]));
 $('#in-url').addEventListener('input', () => {
-  if ($('#in-url').value && selectedFile) { $('#in-file').value = ''; $('#in-file').dispatchEvent(new Event('change')); }
+  // Un enlace nuevo de YouTube u otra web sustituye al vídeo subido; uno de red social lo acompaña.
+  if (selectedFile && $('#in-url').value && !socialNetwork($('#in-url').value)) setFile(null);
+  updateGuide();
 });
 
 $('#form-new').addEventListener('submit', async (e) => {
@@ -314,6 +376,12 @@ $('#form-new').addEventListener('submit', async (e) => {
   const url = $('#in-url').value.trim();
   const text = $('#in-text').value.trim();
   if (!url && !selectedFile && !text) { toast('Pega un enlace o sube un vídeo'); return; }
+  if (socialNetwork(url) && !selectedFile) {
+    updateGuide();
+    $('#guide').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    toast('Primero descarga el vídeo y súbelo');
+    return;
+  }
 
   const btn = $('#btn-generate');
   btn.disabled = true;
@@ -322,7 +390,7 @@ $('#form-new').addEventListener('submit', async (e) => {
   try {
     const r = await extractRecipe({ url, file: selectedFile, text }, (m) => { $('#loading-msg').textContent = m; });
     if (r.es_receta === false) {
-      const tip = url && !youtubeUrl(url) ? ' Descarga el vídeo y súbelo con «Subir un vídeo».' : '';
+      const tip = url && !youtubeUrl(url) && !selectedFile ?' Descarga el vídeo y súbelo con «Subir un vídeo».' : '';
       throw new Error(`No se encontró una receta. ${r.motivo || ''}${tip}`);
     }
     r.fuente = url || selectedFile?.name || '';
@@ -453,14 +521,36 @@ document.querySelectorAll('[data-dismiss]').forEach((b) => b.addEventListener('c
 }));
 
 /* ---------- Inicio ---------- */
-(function init() {
-  // Enlace compartido desde otra app (Android: "Compartir" → Recetario)
-  const p = new URLSearchParams(location.search);
-  const shared = p.get('url') || firstUrl(p.get('text')) || firstUrl(p.get('title'));
-  if (shared) {
-    $('#in-url').value = shared;
-    history.replaceState(null, '', location.pathname);
+// Lo compartido desde otra app (Android: "Compartir → Recetario"): el service worker lo deja en caché.
+async function loadShared() {
+  const cache = await caches.open('recetario-share');
+  const metaRes = await cache.match('./shared-meta');
+  if (!metaRes) return;
+  const meta = await metaRes.json();
+  const link = meta.url || firstUrl(meta.text) || firstUrl(meta.title);
+  if (link) $('#in-url').value = link;
+  if (meta.video) {
+    const res = await cache.match('./shared-video');
+    if (res) {
+      const blob = await res.blob();
+      const name = decodeURIComponent(res.headers.get('X-File-Name') || 'video.mp4');
+      setFile(new File([blob], name, { type: blob.type || 'video/mp4' }));
+    }
   }
+  await cache.delete('./shared-meta');
+  await cache.delete('./shared-video');
+  updateGuide();
+  if (selectedFile) toast('Vídeo recibido. Pulsa «Generar receta».');
+}
+
+(function init() {
+  const p = new URLSearchParams(location.search);
+  // Compatibilidad con la versión anterior, que recibía el enlace en la URL.
+  const shared = p.get('url') || firstUrl(p.get('text')) || firstUrl(p.get('title'));
+  if (shared) $('#in-url').value = shared;
+  if (p.get('shared') && 'caches' in window) loadShared().catch(() => toast('No se pudo cargar lo compartido'));
+  if (location.search) history.replaceState(null, '', location.pathname);
+  updateGuide();
 
   const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;

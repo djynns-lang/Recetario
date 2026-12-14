@@ -38,14 +38,20 @@
     <section id="view-new" class="view">
       <form id="form-new" class="card" autocomplete="off">
         <label for="in-url" class="label">Enlace del vídeo</label>
-        <input id="in-url" type="url" inputmode="url" placeholder="https://youtube.com/… · tiktok.com/… · instagram.com/…">
+        <input id="in-url" type="url" inputmode="url" placeholder="https://youtube.com/…">
 
-        <div class="divider"><span>o</span></div>
+        <div id="guide" class="guide" hidden>
+          <strong id="guide-title">Este enlace necesita el vídeo</strong>
+          <p id="guide-why"></p>
+          <ol id="guide-steps"></ol>
+        </div>
+
+        <div class="divider"><span id="divider-text">o</span></div>
 
         <label class="file-drop" for="in-file">
           <input id="in-file" type="file" accept="video/*">
           <span id="file-label">Subir un vídeo desde el móvil</span>
-          <small>Para TikTok, Instagram o vídeos descargados</small>
+          <small>Para Instagram, TikTok o vídeos descargados</small>
         </label>
 
         <details class="extra">
@@ -54,7 +60,7 @@
         </details>
 
         <button type="submit" id="btn-generate" class="btn primary">Generar receta</button>
-        <p class="help">YouTube funciona con solo el enlace. Para TikTok o Instagram, el enlace se intenta, pero lo más fiable es descargar el vídeo y subirlo.</p>
+        <p class="help">YouTube funciona con solo el enlace. Para Instagram y TikTok, descarga el vídeo y súbelo: la app te guía al pegar el enlace.</p>
       </form>
 
       <div id="loading" class="card loading" hidden>
