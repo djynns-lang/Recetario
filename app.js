@@ -37,6 +37,8 @@ Reglas:
 - Si una cantidad no se dice pero se puede estimar por lo que se ve, ponla seguida de "(aprox.)". Si no se puede estimar, deja "cantidad" vacío o pon "al gusto".
 - Usa "grupo" solo si la receta tiene partes distintas (por ejemplo "Masa", "Relleno"); si no, déjalo vacío y usa un solo grupo.
 - Los pasos deben ser claros, en orden, e incluir temperaturas y tiempos cuando aparezcan.
+- "porciones" debe empezar por un número ("4 personas", "12 galletas"). Si no se dice, estímalo por las cantidades.
+- En "cantidad" pon primero el número y después la unidad ("200 g", "1/2 cucharadita", "2 dientes"), para poder ajustar las raciones.
 - Deja vacíos los campos que no puedas determinar ("" o []).
 - Si el contenido no contiene una receta o no puedes acceder a él, devuelve "es_receta": false y explica el motivo en "motivo".`;
 
@@ -223,45 +225,136 @@ async function extractRecipe({ url, file, text }, onStatus) {
   return generate([{ text: PROMPT + extra }]);
 }
 
+/* ---------- Raciones: escalar cantidades ---------- */
+let servings = null; // raciones elegidas para la receta mostrada
+
+const FRAC = { '¼': 1 / 4, '½': 1 / 2, '¾': 3 / 4, '⅓': 1 / 3, '⅔': 2 / 3, '⅛': 1 / 8 };
+const NUM = String.raw`(?:\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:[.,]\d+)?\s?[¼½¾⅓⅔⅛]?|[¼½¾⅓⅔⅛])`;
+const QTY_RE = new RegExp(`^\\s*(${NUM})(?:\\s*[-–a]\\s*(${NUM}))?(?=\\s|$|[a-zA-Z(])`);
+
+function baseServings(r) {
+  const m = String(r?.porciones || '').match(/\d+(?:[.,]\d+)?/);
+  const n = m ? parseFloat(m[0].replace(',', '.')) : NaN;
+  return n > 0 ? n : null;
+}
+const factor = () => (servings && baseServings(current) ? servings / baseServings(current) : 1);
+
+function toNum(t) {
+  t = t.trim();
+  let m;
+  if ((m = t.match(/^(\d+)\s+(\d+)\/(\d+)$/))) return +m[1] + m[2] / m[3];
+  if ((m = t.match(/^(\d+)\/(\d+)$/))) return m[1] / m[2];
+  m = t.match(/^(\d+(?:[.,]\d+)?)?\s?([¼½¾⅓⅔⅛])?$/);
+  return m ? (m[1] ? parseFloat(m[1].replace(',', '.')) : 0) + (m[2] ? FRAC[m[2]] : 0) : NaN;
+}
+
+function fmtQty(n, unit) {
+  const dec = (x, d) => String(+x.toFixed(d)).replace('.', ',');
+  if (/^(g|gr|gramos?|ml|mililitros?)\b/i.test(unit)) {
+    return dec(n >= 100 ? Math.round(n / 5) * 5 : n >= 10 ? Math.round(n) : n, 1);
+  }
+  if (/^(kg|kilos?|l|litros?|cl|dl)\b/i.test(unit)) return dec(n, 2);
+  if (n >= 10) return String(Math.round(n));
+  // Piezas, cucharadas, tazas…: al cuarto más cercano, con fracciones
+  const q = Math.round(n * 4) / 4 || 0.25;
+  const whole = Math.floor(q);
+  const frac = { 0.25: '¼', 0.5: '½', 0.75: '¾' }[q - whole] || '';
+  return whole ? `${whole}${frac ? ` ${frac}` : ''}` : frac;
+}
+
+function scaleQty(cant, f = factor()) {
+  if (!cant || f === 1) return cant || '';
+  const m = cant.match(QTY_RE);
+  if (!m) return cant; // "al gusto", "un chorrito"…
+  let unit = cant.slice(m[0].length).trim();
+  let a = toNum(m[1]) * f;
+  let b = m[2] ? toNum(m[2]) * f : NaN;
+  if (Number.isNaN(a)) return cant;
+  // 1000 g → 1 kg, 1000 ml → 1 l
+  const big = unit.match(/^(g|gr|gramos?|ml|mililitros?)\b/i);
+  if (big && Math.max(a, b || 0) >= 1000) {
+    const kilo = /^g/i.test(big[1]) ? 'kg' : 'l';
+    a /= 1000; b /= 1000;
+    unit = kilo + unit.slice(big[0].length);
+  }
+  const range = Number.isNaN(b) ? '' : `–${fmtQty(b, unit)}`;
+  return `${fmtQty(a, unit)}${range}${unit ? ` ${unit}` : ''}`;
+}
+
+// Texto de un ingrediente con la cantidad ya ajustada ("sal (al gusto)" en vez de "al gusto sal").
+function ingredientParts(i) {
+  const cant = (i.cantidad || '').trim();
+  if (/^al gusto$/i.test(cant)) return { qty: '', name: `${i.ingrediente} (al gusto)` };
+  return { qty: scaleQty(cant), name: i.ingrediente || '' };
+}
+
+function servingsLabel(r) {
+  const base = baseServings(r);
+  if (!base || !servings || servings === base) return r.porciones || '';
+  const word = String(r.porciones).replace(/^\D*\d+(?:[.,]\d+)?\s*/, '').trim() || 'raciones';
+  return `${servings} ${word}`;
+}
+
 /* ---------- Render ---------- */
 function recipeHtml(r) {
+  const icon = (id) => `<svg class="ic"><use href="#i-${id}"/></svg>`;
+  const base = baseServings(r);
+  const people = base
+    ? `<div class="servings">${icon('users')}<small>Raciones</small>
+        <span class="stepper">
+          <button type="button" data-step="-1" aria-label="Menos raciones" ${servings <= 1 ? 'disabled' : ''}>−</button>
+          <strong id="srv-num">${servings}</strong>
+          <button type="button" data-step="1" aria-label="Más raciones" ${servings >= 50 ? 'disabled' : ''}>+</button>
+        </span></div>`
+    : r.porciones && `<div>${icon('users')}<small>Raciones</small><strong>${esc(r.porciones)}</strong></div>`;
   const chips = [
-    r.porciones && `🍽 ${esc(r.porciones)}`,
-    r.tiempo_total && `⏱ ${esc(r.tiempo_total)}`,
-    r.dificultad && `📊 ${esc(r.dificultad)}`,
-  ].filter(Boolean).map((c) => `<span class="chip">${c}</span>`).join('');
+    people,
+    r.tiempo_total && `<div>${icon('clock')}<small>Tiempo</small><strong>${esc(r.tiempo_total)}</strong></div>`,
+    r.dificultad && `<div>${icon('level')}<small>Dificultad</small><strong>${esc(r.dificultad)}</strong></div>`,
+  ].filter(Boolean).join('');
+
+  const scaled = base && servings !== base;
+  const scaledNote = scaled
+    ? `<p class="scaled-note">Cantidades para ${esc(servingsLabel(r))} (la receta original es para ${esc(r.porciones)}). <button type="button" class="link-btn" data-reset>Restablecer</button></p>`
+    : '';
 
   const groups = (r.ingredientes || []).map((g) => {
-    const items = (g.items || []).map((i) => `
-      <li><span>${i.cantidad ? `<span class="qty">${esc(i.cantidad)}</span> ` : ''}${esc(i.ingrediente)}${i.nota ? ` <span class="note">(${esc(i.nota)})</span>` : ''}</span></li>`).join('');
+    const items = (g.items || []).map((i) => {
+      const { qty, name } = ingredientParts(i);
+      return `
+      <li><span>${qty ? `<span class="qty${scaled ? ' changed' : ''}">${esc(qty)}</span> ` : ''}${esc(name)}${i.nota ? ` <span class="note">(${esc(i.nota)})</span>` : ''}</span></li>`;
+    }).join('');
     return `${g.grupo ? `<h4>${esc(g.grupo)}</h4>` : ''}<ul class="ingredients">${items}</ul>`;
   }).join('');
 
   const steps = (r.pasos || []).map((p) => `<li>${esc(p)}</li>`).join('');
   const tips = (r.consejos || []).filter(Boolean).map((p) => `<li>${esc(p)}</li>`).join('');
   const src = r.fuente && /^https?:/i.test(r.fuente)
-    ? `<a class="source" href="${esc(r.fuente)}" target="_blank" rel="noopener">Ver vídeo original</a>`
+    ? `<a class="source" href="${esc(r.fuente)}" target="_blank" rel="noopener">${icon('link')}Ver vídeo original</a>`
     : (r.fuente ? `<span class="source note">Fuente: ${esc(r.fuente)}</span>` : '');
 
   return `
     <h2>${esc(r.titulo || 'Receta')}</h2>
     ${r.descripcion ? `<p class="desc">${esc(r.descripcion)}</p>` : ''}
-    ${chips ? `<div class="chips">${chips}</div>` : ''}
+    ${chips ? `<div class="meta">${chips}</div>` : ''}
     ${src}
-    ${groups ? `<h3>Ingredientes</h3>${groups}` : ''}
-    ${steps ? `<h3>Preparación</h3><ol class="steps">${steps}</ol>` : ''}
+    ${groups ? `<h3>Ingredientes</h3>${scaledNote}${groups}` : ''}
+    ${steps ? `<h3>Preparación</h3>${scaled ? '<p class="scaled-note">Las cantidades que aparecen dentro de los pasos son las de la receta original.</p>' : ''}<ol class="steps">${steps}</ol>` : ''}
     ${tips ? `<h3>Consejos</h3><ul class="tips">${tips}</ul>` : ''}`;
 }
 
 function recipeText(r) {
   const lines = [r.titulo || 'Receta'];
   if (r.descripcion) lines.push(r.descripcion);
-  const meta = [r.porciones, r.tiempo_total, r.dificultad].filter(Boolean).join(' · ');
+  const meta = [servingsLabel(r), r.tiempo_total, r.dificultad].filter(Boolean).join(' · ');
   if (meta) lines.push(meta);
   lines.push('', 'INGREDIENTES');
   for (const g of r.ingredientes || []) {
     if (g.grupo) lines.push(`${g.grupo}:`);
-    for (const i of g.items || []) lines.push(`• ${[i.cantidad, i.ingrediente].filter(Boolean).join(' ')}${i.nota ? ` (${i.nota})` : ''}`);
+    for (const i of g.items || []) {
+      const { qty, name } = ingredientParts(i);
+      lines.push(`• ${[qty, name].filter(Boolean).join(' ')}${i.nota ? ` (${i.nota})` : ''}`);
+    }
   }
   lines.push('', 'PREPARACIÓN');
   (r.pasos || []).forEach((p, n) => lines.push(`${n + 1}. ${p}`));
@@ -270,9 +363,17 @@ function recipeText(r) {
   return lines.join('\n');
 }
 
+function renderRecipe() {
+  // Conserva los ingredientes marcados al recalcular.
+  const done = [...document.querySelectorAll('#recipe .ingredients li')].map((li) => li.classList.contains('done'));
+  $('#recipe').innerHTML = recipeHtml(current);
+  document.querySelectorAll('#recipe .ingredients li').forEach((li, n) => li.classList.toggle('done', !!done[n]));
+}
+
 function showRecipe(r, savedId = null) {
   current = r;
   currentSavedId = savedId;
+  servings = baseServings(r);
   $('#recipe').innerHTML = recipeHtml(r);
   $('#btn-save').hidden = !!savedId;
   $('#btn-delete').hidden = !savedId;
@@ -307,18 +408,46 @@ function showView(id) {
 
 function updateKeyHint() { $('#key-hint').hidden = !!settings.key; }
 
+/* ---------- Tema: automático, claro u oscuro ---------- */
+const THEME_KEY = 'rc_theme'; // el <head> lo lee también, para no parpadear al abrir
+const darkMQ = matchMedia('(prefers-color-scheme: dark)');
+const themePref = () => localStorage.getItem(THEME_KEY) || 'auto';
+
+function applyTheme(pref = themePref()) {
+  const root = document.documentElement;
+  if (pref === 'light' || pref === 'dark') root.dataset.theme = pref;
+  else delete root.dataset.theme;
+  const dark = pref === 'dark' || (pref !== 'light' && darkMQ.matches);
+  $('meta[name="theme-color"]').content = dark ? '#0f0e0d' : '#faf9f7';
+  return dark;
+}
+function setTheme(pref) {
+  localStorage.setItem(THEME_KEY, pref);
+  applyTheme(pref);
+}
+darkMQ.addEventListener('change', () => applyTheme());
+$('#btn-theme').addEventListener('click', () => {
+  const isDark = applyTheme();
+  setTheme(isDark ? 'light' : 'dark');
+});
+
 function openSettings() {
   $('#in-key').value = settings.key;
   $('#in-model').value = settings.model;
+  const pref = themePref();
+  document.querySelectorAll('input[name="theme"]').forEach((r) => { r.checked = r.value === pref; });
   $('#dlg-settings').showModal();
 }
+// Vista previa del tema al elegirlo; si se cancela, se vuelve al guardado.
+document.querySelectorAll('input[name="theme"]').forEach((r) => r.addEventListener('change', () => applyTheme(r.value)));
 
 /* ---------- Eventos ---------- */
 document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => showView(t.dataset.view)));
 $('#btn-settings').addEventListener('click', openSettings);
 $('#btn-key-hint').addEventListener('click', openSettings);
 $('#dlg-settings').addEventListener('close', () => {
-  if ($('#dlg-settings').returnValue !== 'save') return;
+  if ($('#dlg-settings').returnValue !== 'save') { applyTheme(); return; }
+  setTheme(document.querySelector('input[name="theme"]:checked')?.value || 'auto');
   settings.key = $('#in-key').value;
   settings.model = $('#in-model').value;
   updateKeyHint();
@@ -335,7 +464,7 @@ function setFile(file) {
     drop.classList.add('has-file');
   } else {
     $('#in-file').value = '';
-    label.textContent = 'Subir un vídeo desde el móvil';
+    label.textContent = 'Subir un vídeo';
     drop.classList.remove('has-file');
   }
   updateGuide();
@@ -407,6 +536,17 @@ $('#form-new').addEventListener('submit', async (e) => {
 });
 
 $('#recipe').addEventListener('click', (e) => {
+  const step = e.target.closest('[data-step]');
+  if (step) {
+    servings = Math.min(50, Math.max(1, servings + Number(step.dataset.step)));
+    renderRecipe();
+    return;
+  }
+  if (e.target.closest('[data-reset]')) {
+    servings = baseServings(current);
+    renderRecipe();
+    return;
+  }
   const li = e.target.closest('.ingredients li');
   if (li) li.classList.toggle('done');
 });
@@ -506,11 +646,9 @@ $('#btn-to-shop').addEventListener('click', () => {
   let n = 0;
   for (const g of current.ingredientes || []) {
     for (const i of g.items || []) {
-      const cant = (i.cantidad || '').trim();
-      const ing = (i.ingrediente || '').trim();
-      if (!ing) continue;
-      const texto = !cant ? ing : /^al gusto$/i.test(cant) ? `${ing} (al gusto)` : `${cant} ${ing}`;
-      list.push({ id: newId(), texto, receta: titulo, hecho: false });
+      if (!(i.ingrediente || '').trim()) continue;
+      const { qty, name } = ingredientParts(i); // con las raciones elegidas
+      list.push({ id: newId(), texto: [qty, name].filter(Boolean).join(' '), receta: titulo, hecho: false });
       n++;
     }
   }
@@ -679,6 +817,7 @@ async function loadShared() {
 
   updateKeyHint();
   updateShopBadge();
+  applyTheme();
   showView('view-new');
 
   if ('serviceWorker' in navigator) {
