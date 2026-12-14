@@ -1,0 +1,475 @@
+'use strict';
+
+/* ---------- Configuración ---------- */
+const API = 'https://generativelanguage.googleapis.com';
+const DEFAULT_MODEL = 'gemini-2.5-flash';
+const INLINE_LIMIT = 15 * 1024 * 1024; // vídeos más grandes van por la File API
+const LS = { key: 'rc_key', model: 'rc_model', recipes: 'rc_recetas', iosHint: 'rc_ios_hint' };
+
+const $ = (s) => document.querySelector(s);
+const settings = {
+  get key() { return localStorage.getItem(LS.key) || ''; },
+  set key(v) { localStorage.setItem(LS.key, v.trim()); },
+  get model() { return localStorage.getItem(LS.model) || DEFAULT_MODEL; },
+  set model(v) { localStorage.setItem(LS.model, v.trim() || DEFAULT_MODEL); },
+};
+
+const PROMPT = `Eres un asistente culinario experto. Analiza el contenido proporcionado (imagen del vídeo, lo que se dice en el audio, el texto que aparece en pantalla y cualquier descripción) y extrae la receta completa.
+
+Responde ÚNICAMENTE con un objeto JSON válido, sin texto adicional ni bloques de código, con esta forma exacta:
+{
+  "es_receta": true,
+  "motivo": "",
+  "titulo": "Nombre del plato",
+  "descripcion": "Una o dos frases sobre el plato",
+  "porciones": "4 personas",
+  "tiempo_total": "45 min",
+  "dificultad": "Fácil | Media | Difícil",
+  "ingredientes": [
+    { "grupo": "", "items": [ { "cantidad": "200 g", "ingrediente": "harina de trigo", "nota": "tamizada" } ] }
+  ],
+  "pasos": ["Paso 1 detallado", "Paso 2 detallado"],
+  "consejos": ["Consejo útil"]
+}
+
+Reglas:
+- Escribe todo en español, aunque el vídeo esté en otro idioma. Usa unidades métricas; si el vídeo usa tazas u onzas, conviértelas e indica la original entre paréntesis.
+- Si una cantidad no se dice pero se puede estimar por lo que se ve, ponla seguida de "(aprox.)". Si no se puede estimar, deja "cantidad" vacío o pon "al gusto".
+- Usa "grupo" solo si la receta tiene partes distintas (por ejemplo "Masa", "Relleno"); si no, déjalo vacío y usa un solo grupo.
+- Los pasos deben ser claros, en orden, e incluir temperaturas y tiempos cuando aparezcan.
+- Deja vacíos los campos que no puedas determinar ("" o []).
+- Si el contenido no contiene una receta o no puedes acceder a él, devuelve "es_receta": false y explica el motivo en "motivo".`;
+
+/* ---------- Estado ---------- */
+let current = null;        // receta mostrada
+let currentSavedId = null; // id si viene de "Mis recetas"
+let selectedFile = null;
+
+/* ---------- Utilidades ---------- */
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { t.hidden = true; }, 2200);
+}
+
+function youtubeUrl(url) {
+  const m = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/i);
+  return m ? `https://www.youtube.com/watch?v=${m[1]}` : null;
+}
+
+function firstUrl(text) {
+  const m = String(text || '').match(/https?:\/\/[^\s]+/i);
+  return m ? m[0] : '';
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1]);
+    r.onerror = () => reject(new Error('No se pudo leer el vídeo.'));
+    r.readAsDataURL(file);
+  });
+}
+
+function parseJson(text) {
+  let t = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a >= 0 && b > a) t = t.slice(a, b + 1);
+  return JSON.parse(t);
+}
+
+/* ---------- Gemini ---------- */
+async function apiError(res) {
+  let msg = `Error ${res.status}`;
+  try { const d = await res.json(); if (d.error?.message) msg = d.error.message; } catch { /* sin cuerpo */ }
+  if (res.status === 400 && /API key/i.test(msg)) msg = 'La clave de API no es válida. Revísala en Ajustes.';
+  if (res.status === 403) msg = 'La clave de API no tiene permiso. Revísala en Ajustes.';
+  if (res.status === 429) msg = 'Has superado el límite de uso de Gemini. Espera un poco y vuelve a intentarlo.';
+  return new Error(msg);
+}
+
+async function generate(parts, { tools } = {}) {
+  const body = {
+    contents: [{ role: 'user', parts }],
+    generationConfig: { temperature: 0.2 },
+  };
+  if (tools) body.tools = tools;
+  else body.generationConfig.responseMimeType = 'application/json';
+
+  const res = await fetch(`${API}/v1beta/models/${encodeURIComponent(settings.model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.key },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await apiError(res);
+  const data = await res.json();
+  const cand = data.candidates?.[0];
+  const text = (cand?.content?.parts || []).map((p) => p.text || '').join('');
+  if (!text) {
+    const why = data.promptFeedback?.blockReason || cand?.finishReason || 'sin respuesta';
+    throw new Error(`Gemini no devolvió resultado (${why}).`);
+  }
+  return parseJson(text);
+}
+
+async function uploadVideo(file, onStatus) {
+  const mime = file.type || 'video/mp4';
+  onStatus('Subiendo el vídeo…');
+  const start = await fetch(`${API}/upload/v1beta/files`, {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': settings.key,
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(file.size),
+      'X-Goog-Upload-Header-Content-Type': mime,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ file: { display_name: file.name || 'video' } }),
+  });
+  if (!start.ok) throw await apiError(start);
+  const uploadUrl = start.headers.get('x-goog-upload-url');
+  if (!uploadUrl) throw new Error('No se pudo iniciar la subida del vídeo. Prueba con un vídeo de menos de 15 MB.');
+
+  const up = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
+    body: file,
+  });
+  if (!up.ok) throw await apiError(up);
+  let info = (await up.json()).file;
+
+  onStatus('Gemini está procesando el vídeo…');
+  const deadline = Date.now() + 3 * 60 * 1000;
+  while (info.state === 'PROCESSING') {
+    if (Date.now() > deadline) throw new Error('El vídeo tarda demasiado en procesarse. Prueba con uno más corto.');
+    await new Promise((r) => setTimeout(r, 3000));
+    const r = await fetch(`${API}/v1beta/${info.name}`, { headers: { 'x-goog-api-key': settings.key } });
+    if (!r.ok) throw await apiError(r);
+    info = await r.json();
+  }
+  if (info.state !== 'ACTIVE') throw new Error('Gemini no pudo procesar el vídeo.');
+  return { file_data: { file_uri: info.uri, mime_type: info.mimeType || mime } };
+}
+
+async function extractRecipe({ url, file, text }, onStatus) {
+  const extra = text ? `\n\nTexto adicional proporcionado por el usuario (descripción o transcripción):\n${text}` : '';
+
+  if (file) {
+    let part;
+    if (file.size <= INLINE_LIMIT) {
+      onStatus('Preparando el vídeo…');
+      part = { inline_data: { mime_type: file.type || 'video/mp4', data: await fileToBase64(file) } };
+    } else {
+      part = await uploadVideo(file, onStatus);
+    }
+    onStatus('Viendo el vídeo y escribiendo la receta…');
+    return generate([part, { text: PROMPT + extra }]);
+  }
+
+  const yt = youtubeUrl(url);
+  if (yt) {
+    onStatus('Viendo el vídeo de YouTube y escribiendo la receta…');
+    return generate([{ file_data: { file_uri: yt } }, { text: PROMPT + extra }]);
+  }
+
+  if (url) {
+    // Otras webs: Gemini no puede descargar el vídeo, pero sí leer la página (descripción, texto).
+    onStatus('Leyendo la página del vídeo…');
+    return generate(
+      [{ text: `${PROMPT}\n\nLee esta página y usa su contenido (título, descripción, comentarios del autor) para extraer la receta: ${url}${extra}` }],
+      { tools: [{ url_context: {} }] },
+    );
+  }
+
+  onStatus('Escribiendo la receta…');
+  return generate([{ text: PROMPT + extra }]);
+}
+
+/* ---------- Render ---------- */
+function recipeHtml(r) {
+  const chips = [
+    r.porciones && `🍽 ${esc(r.porciones)}`,
+    r.tiempo_total && `⏱ ${esc(r.tiempo_total)}`,
+    r.dificultad && `📊 ${esc(r.dificultad)}`,
+  ].filter(Boolean).map((c) => `<span class="chip">${c}</span>`).join('');
+
+  const groups = (r.ingredientes || []).map((g) => {
+    const items = (g.items || []).map((i) => `
+      <li><span>${i.cantidad ? `<span class="qty">${esc(i.cantidad)}</span> ` : ''}${esc(i.ingrediente)}${i.nota ? ` <span class="note">(${esc(i.nota)})</span>` : ''}</span></li>`).join('');
+    return `${g.grupo ? `<h4>${esc(g.grupo)}</h4>` : ''}<ul class="ingredients">${items}</ul>`;
+  }).join('');
+
+  const steps = (r.pasos || []).map((p) => `<li>${esc(p)}</li>`).join('');
+  const tips = (r.consejos || []).filter(Boolean).map((p) => `<li>${esc(p)}</li>`).join('');
+  const src = r.fuente && /^https?:/i.test(r.fuente)
+    ? `<a class="source" href="${esc(r.fuente)}" target="_blank" rel="noopener">Ver vídeo original</a>`
+    : (r.fuente ? `<span class="source note">Fuente: ${esc(r.fuente)}</span>` : '');
+
+  return `
+    <h2>${esc(r.titulo || 'Receta')}</h2>
+    ${r.descripcion ? `<p class="desc">${esc(r.descripcion)}</p>` : ''}
+    ${chips ? `<div class="chips">${chips}</div>` : ''}
+    ${src}
+    ${groups ? `<h3>Ingredientes</h3>${groups}` : ''}
+    ${steps ? `<h3>Preparación</h3><ol class="steps">${steps}</ol>` : ''}
+    ${tips ? `<h3>Consejos</h3><ul class="tips">${tips}</ul>` : ''}`;
+}
+
+function recipeText(r) {
+  const lines = [r.titulo || 'Receta'];
+  if (r.descripcion) lines.push(r.descripcion);
+  const meta = [r.porciones, r.tiempo_total, r.dificultad].filter(Boolean).join(' · ');
+  if (meta) lines.push(meta);
+  lines.push('', 'INGREDIENTES');
+  for (const g of r.ingredientes || []) {
+    if (g.grupo) lines.push(`${g.grupo}:`);
+    for (const i of g.items || []) lines.push(`• ${[i.cantidad, i.ingrediente].filter(Boolean).join(' ')}${i.nota ? ` (${i.nota})` : ''}`);
+  }
+  lines.push('', 'PREPARACIÓN');
+  (r.pasos || []).forEach((p, n) => lines.push(`${n + 1}. ${p}`));
+  if (r.consejos?.length) { lines.push('', 'CONSEJOS'); r.consejos.forEach((c) => lines.push(`• ${c}`)); }
+  if (r.fuente) lines.push('', `Vídeo: ${r.fuente}`);
+  return lines.join('\n');
+}
+
+function showRecipe(r, savedId = null) {
+  current = r;
+  currentSavedId = savedId;
+  $('#recipe').innerHTML = recipeHtml(r);
+  $('#btn-save').hidden = !!savedId;
+  $('#btn-delete').hidden = !savedId;
+  showView('view-recipe');
+  window.scrollTo(0, 0);
+}
+
+/* ---------- Recetas guardadas ---------- */
+const loadRecipes = () => { try { return JSON.parse(localStorage.getItem(LS.recipes)) || []; } catch { return []; } };
+const storeRecipes = (list) => localStorage.setItem(LS.recipes, JSON.stringify(list));
+
+function renderSaved() {
+  const q = $('#in-search').value.trim().toLowerCase();
+  const list = loadRecipes().filter((r) => !q || JSON.stringify([r.titulo, r.ingredientes]).toLowerCase().includes(q));
+  $('#saved-list').innerHTML = list.map((r) => `
+    <li data-id="${esc(r.id)}">
+      <strong>${esc(r.titulo || 'Receta')}</strong>
+      <small>${[r.tiempo_total, r.porciones].filter(Boolean).map(esc).join(' · ')}${r.tiempo_total || r.porciones ? ' · ' : ''}${new Date(r.guardada).toLocaleDateString('es')}</small>
+    </li>`).join('');
+  $('#saved-empty').hidden = list.length > 0 || !!q;
+}
+
+/* ---------- Navegación ---------- */
+function showView(id) {
+  document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== id; });
+  document.querySelectorAll('.tab').forEach((t) => {
+    t.classList.toggle('active', t.dataset.view === id || (id === 'view-recipe' && t.dataset.view === (currentSavedId ? 'view-saved' : 'view-new')));
+  });
+  if (id === 'view-saved') renderSaved();
+}
+
+function updateKeyHint() { $('#key-hint').hidden = !!settings.key; }
+
+function openSettings() {
+  $('#in-key').value = settings.key;
+  $('#in-model').value = settings.model;
+  $('#dlg-settings').showModal();
+}
+
+/* ---------- Eventos ---------- */
+document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => showView(t.dataset.view)));
+$('#btn-settings').addEventListener('click', openSettings);
+$('#btn-key-hint').addEventListener('click', openSettings);
+$('#dlg-settings').addEventListener('close', () => {
+  if ($('#dlg-settings').returnValue !== 'save') return;
+  settings.key = $('#in-key').value;
+  settings.model = $('#in-model').value;
+  updateKeyHint();
+  toast('Ajustes guardados');
+});
+
+$('#in-file').addEventListener('change', (e) => {
+  selectedFile = e.target.files[0] || null;
+  const label = $('#file-label');
+  const drop = label.closest('.file-drop');
+  if (selectedFile) {
+    label.textContent = `${selectedFile.name} (${(selectedFile.size / 1048576).toFixed(1)} MB)`;
+    drop.classList.add('has-file');
+    $('#in-url').value = '';
+  } else {
+    label.textContent = 'Subir un vídeo desde el móvil';
+    drop.classList.remove('has-file');
+  }
+});
+$('#in-url').addEventListener('input', () => {
+  if ($('#in-url').value && selectedFile) { $('#in-file').value = ''; $('#in-file').dispatchEvent(new Event('change')); }
+});
+
+$('#form-new').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!settings.key) { openSettings(); return; }
+  const url = $('#in-url').value.trim();
+  const text = $('#in-text').value.trim();
+  if (!url && !selectedFile && !text) { toast('Pega un enlace o sube un vídeo'); return; }
+
+  const btn = $('#btn-generate');
+  btn.disabled = true;
+  $('#error').hidden = true;
+  $('#loading').hidden = false;
+  try {
+    const r = await extractRecipe({ url, file: selectedFile, text }, (m) => { $('#loading-msg').textContent = m; });
+    if (r.es_receta === false) {
+      const tip = url && !youtubeUrl(url) ? ' Descarga el vídeo y súbelo con «Subir un vídeo».' : '';
+      throw new Error(`No se encontró una receta. ${r.motivo || ''}${tip}`);
+    }
+    r.fuente = url || selectedFile?.name || '';
+    showRecipe(r);
+  } catch (err) {
+    const msg = err instanceof TypeError ? 'Sin conexión o la petición fue bloqueada. Comprueba tu conexión a internet.' : err.message;
+    $('#error').textContent = msg;
+    $('#error').hidden = false;
+  } finally {
+    btn.disabled = false;
+    $('#loading').hidden = true;
+  }
+});
+
+$('#recipe').addEventListener('click', (e) => {
+  const li = e.target.closest('.ingredients li');
+  if (li) li.classList.toggle('done');
+});
+
+$('#btn-save').addEventListener('click', () => {
+  const list = loadRecipes();
+  const saved = { ...current, id: crypto.randomUUID?.() || String(Date.now()), guardada: Date.now() };
+  list.unshift(saved);
+  storeRecipes(list);
+  currentSavedId = saved.id;
+  $('#btn-save').hidden = true;
+  $('#btn-delete').hidden = false;
+  toast('Receta guardada');
+});
+
+$('#btn-delete').addEventListener('click', () => {
+  if (!confirm('¿Eliminar esta receta?')) return;
+  storeRecipes(loadRecipes().filter((r) => r.id !== currentSavedId));
+  currentSavedId = null;
+  toast('Receta eliminada');
+  showView('view-saved');
+});
+
+$('#btn-share').addEventListener('click', async () => {
+  const text = recipeText(current);
+  if (navigator.share) {
+    try { await navigator.share({ title: current.titulo, text }); } catch { /* cancelado */ }
+  } else {
+    await navigator.clipboard.writeText(text);
+    toast('Receta copiada');
+  }
+});
+
+$('#saved-list').addEventListener('click', (e) => {
+  const li = e.target.closest('li[data-id]');
+  if (!li) return;
+  const r = loadRecipes().find((x) => x.id === li.dataset.id);
+  if (r) showRecipe(r, r.id);
+});
+$('#in-search').addEventListener('input', renderSaved);
+
+/* ---------- Exportar / importar ---------- */
+async function exportRecipes() {
+  const recetas = loadRecipes();
+  if (!recetas.length) { toast('No hay recetas que exportar'); return; }
+  const data = JSON.stringify({ app: 'recetario', version: 1, exportada: new Date().toISOString(), recetas }, null, 2);
+  const name = `recetario-${new Date().toISOString().slice(0, 10)}.json`;
+  const file = new File([data], name, { type: 'application/json' });
+
+  // En móvil, la hoja de compartir permite guardar en Archivos, Drive, enviarlo por WhatsApp…
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: 'Mis recetas' }); return; }
+    catch (err) { if (err.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast(`${recetas.length} recetas exportadas`);
+}
+
+function isRecipe(r) {
+  return r && typeof r === 'object' && typeof r.titulo === 'string' && (Array.isArray(r.ingredientes) || Array.isArray(r.pasos));
+}
+
+async function importRecipes(file) {
+  let parsed;
+  try { parsed = JSON.parse(await file.text()); } catch { throw new Error('El archivo no es un JSON válido.'); }
+  const incoming = (Array.isArray(parsed) ? parsed : parsed?.recetas);
+  if (!Array.isArray(incoming)) throw new Error('El archivo no contiene recetas del Recetario.');
+
+  const list = loadRecipes();
+  const sig = (r) => JSON.stringify([r.titulo, r.fuente || '', r.pasos || []]);
+  const ids = new Set(list.map((r) => r.id));
+  const sigs = new Set(list.map(sig));
+  let added = 0, skipped = 0;
+  for (const r of incoming) {
+    if (!isRecipe(r)) { skipped++; continue; }
+    if ((r.id && ids.has(r.id)) || sigs.has(sig(r))) { skipped++; continue; }
+    const id = r.id || crypto.randomUUID?.() || `${Date.now()}-${added}`;
+    ids.add(id);
+    sigs.add(sig(r));
+    list.push({ ...r, id, guardada: Number(r.guardada) || Date.now() });
+    added++;
+  }
+  list.sort((a, b) => b.guardada - a.guardada);
+  storeRecipes(list);
+  return { added, skipped };
+}
+
+$('#btn-export').addEventListener('click', exportRecipes);
+$('#in-import').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const { added, skipped } = await importRecipes(file);
+    renderSaved();
+    toast(added
+      ? `${added} recetas importadas${skipped ? `, ${skipped} ya existían o no eran válidas` : ''}`
+      : 'No había recetas nuevas en el archivo');
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.querySelectorAll('[data-dismiss]').forEach((b) => b.addEventListener('click', () => {
+  $(`#${b.dataset.dismiss}`).hidden = true;
+  if (b.dataset.dismiss === 'ios-hint') localStorage.setItem(LS.iosHint, '1');
+}));
+
+/* ---------- Inicio ---------- */
+(function init() {
+  // Enlace compartido desde otra app (Android: "Compartir" → Recetario)
+  const p = new URLSearchParams(location.search);
+  const shared = p.get('url') || firstUrl(p.get('text')) || firstUrl(p.get('title'));
+  if (shared) {
+    $('#in-url').value = shared;
+    history.replaceState(null, '', location.pathname);
+  }
+
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  $('#ios-hint').hidden = !(isIOS && !standalone && !localStorage.getItem(LS.iosHint));
+
+  updateKeyHint();
+  showView('view-new');
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => { /* sin modo offline */ });
+  }
+})();

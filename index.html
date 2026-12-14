@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Recetario</title>
+  <meta name="description" content="Convierte vídeo recetas en recetas de texto.">
+  <meta name="theme-color" content="#d9480f">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" href="./icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Recetario">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>Recetario</h1>
+    <button id="btn-settings" class="icon-btn" aria-label="Ajustes" title="Ajustes">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.8 7.8 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.8 7.8 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.6 7.6 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.6 7.6 0 0 0 1.7-1l2.5 1 2-3.5L19.4 13ZM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></svg>
+    </button>
+  </header>
+
+  <div id="ios-hint" class="banner" hidden>
+    <span>Instálala: pulsa <strong>Compartir</strong> y luego <strong>Añadir a pantalla de inicio</strong>.</span>
+    <button class="link-btn" data-dismiss="ios-hint">Cerrar</button>
+  </div>
+
+  <div id="key-hint" class="banner warn" hidden>
+    <span>Falta tu clave de Gemini. Configúrala para empezar.</span>
+    <button class="link-btn" id="btn-key-hint">Configurar</button>
+  </div>
+
+  <main>
+    <!-- Nueva receta -->
+    <section id="view-new" class="view">
+      <form id="form-new" class="card" autocomplete="off">
+        <label for="in-url" class="label">Enlace del vídeo</label>
+        <input id="in-url" type="url" inputmode="url" placeholder="https://youtube.com/… · tiktok.com/… · instagram.com/…">
+
+        <div class="divider"><span>o</span></div>
+
+        <label class="file-drop" for="in-file">
+          <input id="in-file" type="file" accept="video/*">
+          <span id="file-label">Subir un vídeo desde el móvil</span>
+          <small>Para TikTok, Instagram o vídeos descargados</small>
+        </label>
+
+        <details class="extra">
+          <summary>Añadir texto (opcional)</summary>
+          <textarea id="in-text" rows="4" placeholder="Pega aquí la descripción o el texto del vídeo si lo tienes. Ayuda a afinar cantidades."></textarea>
+        </details>
+
+        <button type="submit" id="btn-generate" class="btn primary">Generar receta</button>
+        <p class="help">YouTube funciona con solo el enlace. Para TikTok o Instagram, el enlace se intenta, pero lo más fiable es descargar el vídeo y subirlo.</p>
+      </form>
+
+      <div id="loading" class="card loading" hidden>
+        <div class="spinner" aria-hidden="true"></div>
+        <p id="loading-msg">Analizando el vídeo…</p>
+      </div>
+
+      <div id="error" class="card error" hidden></div>
+    </section>
+
+    <!-- Receta -->
+    <section id="view-recipe" class="view" hidden>
+      <article id="recipe" class="card recipe"></article>
+      <div class="actions">
+        <button id="btn-save" class="btn primary">Guardar</button>
+        <button id="btn-share" class="btn">Compartir</button>
+        <button id="btn-delete" class="btn danger" hidden>Eliminar</button>
+      </div>
+    </section>
+
+    <!-- Guardadas -->
+    <section id="view-saved" class="view" hidden>
+      <input id="in-search" type="search" placeholder="Buscar receta o ingrediente…" class="search">
+      <ul id="saved-list" class="saved-list"></ul>
+      <p id="saved-empty" class="empty" hidden>Aún no has guardado recetas.</p>
+      <div class="actions backup">
+        <button id="btn-export" class="btn">Exportar</button>
+        <label class="btn" for="in-import">Importar<input id="in-import" type="file" accept=".json,application/json" hidden></label>
+      </div>
+      <p class="help center">Exporta un archivo con todas tus recetas para guardarlo como copia o pasarlo a otro móvil.</p>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <button data-view="view-new" class="tab active">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>
+      Nueva
+    </button>
+    <button data-view="view-saved" class="tab">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M6 2h12a2 2 0 0 1 2 2v18l-8-4-8 4V4a2 2 0 0 1 2-2Z"/></svg>
+      Mis recetas
+    </button>
+  </nav>
+
+  <!-- Ajustes -->
+  <dialog id="dlg-settings">
+    <form method="dialog" id="form-settings">
+      <h2>Ajustes</h2>
+      <label for="in-key" class="label">Clave de API de Gemini</label>
+      <input id="in-key" type="password" placeholder="AIza…" autocomplete="off" spellcheck="false">
+      <p class="help">Consíguela gratis en <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. Se guarda solo en este dispositivo.</p>
+
+      <label for="in-model" class="label">Modelo</label>
+      <input id="in-model" type="text" spellcheck="false">
+      <p class="help">Por defecto <code>gemini-2.5-flash</code>. Puedes cambiarlo si Google publica uno más nuevo.</p>
+
+      <div class="actions">
+        <button value="cancel" class="btn">Cancelar</button>
+        <button value="save" id="btn-settings-save" class="btn primary">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
