@@ -79,6 +79,7 @@
         <button id="btn-share" class="btn">Compartir</button>
         <button id="btn-delete" class="btn danger" hidden>Eliminar</button>
       </div>
+      <button id="btn-to-shop" class="btn wide">🛒 Añadir ingredientes a la compra</button>
     </section>
 
     <!-- Guardadas -->
@@ -92,6 +93,21 @@
       </div>
       <p class="help center">Exporta un archivo con todas tus recetas para guardarlo como copia o pasarlo a otro móvil.</p>
     </section>
+
+    <!-- Lista de la compra -->
+    <section id="view-shop" class="view" hidden>
+      <form id="form-shop" class="shop-add" autocomplete="off">
+        <input id="in-shop" type="text" placeholder="Añadir algo a la lista…">
+        <button class="btn primary" aria-label="Añadir">+</button>
+      </form>
+      <div id="shop-list"></div>
+      <p id="shop-empty" class="empty" hidden>La lista está vacía.<br>Añade ingredientes desde una receta con «Añadir ingredientes a la compra».</p>
+      <div id="shop-actions" class="actions backup">
+        <button id="btn-shop-share" class="btn">Compartir</button>
+        <button id="btn-shop-clear-done" class="btn">Quitar marcados</button>
+        <button id="btn-shop-clear" class="btn danger">Vaciar</button>
+      </div>
+    </section>
   </main>
 
   <nav class="tabbar">
@@ -102,6 +118,10 @@
     <button data-view="view-saved" class="tab">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M6 2h12a2 2 0 0 1 2 2v18l-8-4-8 4V4a2 2 0 0 1 2-2Z"/></svg>
       Mis recetas
+    </button>
+    <button data-view="view-shop" class="tab">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M7 18a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM1 2v2h2l3.6 7.6-1.35 2.4A2 2 0 0 0 7 17h12v-2H7.4l1.1-2h7.5a2 2 0 0 0 1.75-1l3.6-6.5A1 1 0 0 0 20.5 4H5.2l-.9-2H1Zm16 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"/></svg>
+      <span>Compra <span id="shop-badge" class="badge" hidden></span></span>
     </button>
   </nav>
 

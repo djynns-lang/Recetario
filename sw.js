@@ -1,5 +1,5 @@
 // Cambia la versión al publicar cambios para que los móviles descarguen la nueva.
-const CACHE = 'recetario-v3';
+const CACHE = 'recetario-v4';
 const SHARE = 'recetario-share'; // lo compartido desde otras apps (Android), hasta que la app lo recoge
 const ASSETS = [
   './',

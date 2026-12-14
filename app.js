@@ -4,7 +4,7 @@
 const API = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MODEL = 'gemini-2.5-flash';
 const INLINE_LIMIT = 15 * 1024 * 1024; // vídeos más grandes van por la File API
-const LS = { key: 'rc_key', model: 'rc_model', recipes: 'rc_recetas', iosHint: 'rc_ios_hint' };
+const LS = { key: 'rc_key', model: 'rc_model', recipes: 'rc_recetas', iosHint: 'rc_ios_hint', shop: 'rc_compra' };
 
 const $ = (s) => document.querySelector(s);
 const settings = {
@@ -302,6 +302,7 @@ function showView(id) {
     t.classList.toggle('active', t.dataset.view === id || (id === 'view-recipe' && t.dataset.view === (currentSavedId ? 'view-saved' : 'view-new')));
   });
   if (id === 'view-saved') renderSaved();
+  if (id === 'view-shop') renderShop();
 }
 
 function updateKeyHint() { $('#key-hint').hidden = !!settings.key; }
@@ -447,6 +448,126 @@ $('#saved-list').addEventListener('click', (e) => {
 });
 $('#in-search').addEventListener('input', renderSaved);
 
+/* ---------- Lista de la compra ---------- */
+// Cada elemento: { id, texto, receta, hecho }. "receta" agrupa la lista ("" = añadidos a mano).
+const loadShop = () => { try { return JSON.parse(localStorage.getItem(LS.shop)) || []; } catch { return []; } };
+const storeShop = (list) => { localStorage.setItem(LS.shop, JSON.stringify(list)); updateShopBadge(); };
+const newId = () => crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+function updateShopBadge() {
+  const pending = loadShop().filter((i) => !i.hecho).length;
+  const b = $('#shop-badge');
+  b.textContent = pending;
+  b.hidden = pending === 0;
+}
+
+function shopGroups(list) {
+  const groups = new Map();
+  for (const i of list) {
+    const k = i.receta || '';
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(i);
+  }
+  // Los añadidos a mano ("Otros") van al final.
+  return [...groups].sort(([a], [b]) => (a === '') - (b === ''));
+}
+
+function renderShop() {
+  const list = loadShop();
+  $('#shop-empty').hidden = list.length > 0;
+  $('#shop-actions').hidden = list.length === 0;
+  $('#shop-list').innerHTML = shopGroups(list).map(([receta, items]) => `
+    <section class="shop-group">
+      <h3>${esc(receta || 'Otros')}</h3>
+      <ul>${items.map((i) => `
+        <li data-id="${esc(i.id)}" class="${i.hecho ? 'done' : ''}">
+          <label><input type="checkbox" ${i.hecho ? 'checked' : ''}> <span>${esc(i.texto)}</span></label>
+          <button class="del" aria-label="Quitar ${esc(i.texto)}">×</button>
+        </li>`).join('')}
+      </ul>
+    </section>`).join('');
+}
+
+function shopText() {
+  const lines = ['🛒 Lista de la compra'];
+  for (const [receta, items] of shopGroups(loadShop().filter((i) => !i.hecho))) {
+    lines.push('', `${receta || 'Otros'}:`);
+    items.forEach((i) => lines.push(`☐ ${i.texto}`));
+  }
+  return lines.join('\n');
+}
+
+$('#btn-to-shop').addEventListener('click', () => {
+  const titulo = current.titulo || 'Receta';
+  const list = loadShop();
+  if (list.some((i) => i.receta === titulo)) {
+    if (!confirm(`«${titulo}» ya está en la lista de la compra. ¿Añadir sus ingredientes otra vez?`)) return;
+  }
+  let n = 0;
+  for (const g of current.ingredientes || []) {
+    for (const i of g.items || []) {
+      const cant = (i.cantidad || '').trim();
+      const ing = (i.ingrediente || '').trim();
+      if (!ing) continue;
+      const texto = !cant ? ing : /^al gusto$/i.test(cant) ? `${ing} (al gusto)` : `${cant} ${ing}`;
+      list.push({ id: newId(), texto, receta: titulo, hecho: false });
+      n++;
+    }
+  }
+  if (!n) { toast('Esta receta no tiene ingredientes'); return; }
+  storeShop(list);
+  toast(`${n} ingredientes añadidos a la compra`);
+});
+
+$('#form-shop').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const texto = $('#in-shop').value.trim();
+  if (!texto) return;
+  storeShop([...loadShop(), { id: newId(), texto, receta: '', hecho: false }]);
+  $('#in-shop').value = '';
+  renderShop();
+});
+
+$('#shop-list').addEventListener('click', (e) => {
+  const li = e.target.closest('li[data-id]');
+  if (!li) return;
+  const list = loadShop();
+  const item = list.find((i) => i.id === li.dataset.id);
+  if (!item) return;
+  if (e.target.closest('.del')) {
+    storeShop(list.filter((i) => i !== item));
+    renderShop();
+  } else if (e.target.matches('input[type=checkbox]')) {
+    item.hecho = e.target.checked;
+    li.classList.toggle('done', item.hecho);
+    storeShop(list);
+  }
+});
+
+$('#btn-shop-clear-done').addEventListener('click', () => {
+  const list = loadShop();
+  const left = list.filter((i) => !i.hecho);
+  if (left.length === list.length) { toast('No hay nada marcado'); return; }
+  storeShop(left);
+  renderShop();
+});
+
+$('#btn-shop-clear').addEventListener('click', () => {
+  if (!confirm('¿Vaciar toda la lista de la compra?')) return;
+  storeShop([]);
+  renderShop();
+});
+
+$('#btn-shop-share').addEventListener('click', async () => {
+  const text = shopText();
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Lista de la compra', text }); } catch { /* cancelado */ }
+  } else {
+    await navigator.clipboard.writeText(text);
+    toast('Lista copiada');
+  }
+});
+
 /* ---------- Exportar / importar ---------- */
 async function exportRecipes() {
   const recetas = loadRecipes();
@@ -557,6 +678,7 @@ async function loadShared() {
   $('#ios-hint').hidden = !(isIOS && !standalone && !localStorage.getItem(LS.iosHint));
 
   updateKeyHint();
+  updateShopBadge();
   showView('view-new');
 
   if ('serviceWorker' in navigator) {

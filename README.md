@@ -9,6 +9,7 @@ PWA que convierte una vídeo receta en una receta de texto (ingredientes, prepar
 - **Otras webs**: pega el enlace y Gemini leerá la página. Si no basta, descarga el vídeo y súbelo.
 - **Compartir (Android)**: con la app instalada, comparte un vídeo de la galería o un enlace de YouTube y elige Recetario; se carga solo. En iPhone no es posible porque Apple no lo permite a las web apps: usa «Subir un vídeo».
 - Las recetas se guardan en el propio dispositivo (pestaña «Mis recetas»).
+- **Lista de la compra**: desde una receta, «Añadir ingredientes a la compra». En la pestaña «Compra» se agrupan por receta; puedes añadir cosas a mano, marcarlas al comprarlas, quitar lo marcado y compartir la lista (WhatsApp, notas…).
 - **Copia de seguridad**: en «Mis recetas», *Exportar* genera un archivo `recetario-AAAA-MM-DD.json` con todas las recetas. En el móvil se abre la hoja de compartir para guardarlo en Archivos o Drive, o enviarlo. *Importar* carga ese archivo en otro dispositivo; las recetas que ya existen no se duplican.
 
 ## Clave de Gemini
